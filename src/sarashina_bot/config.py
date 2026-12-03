@@ -14,8 +14,8 @@ class Config:
     discord_token: str
     api_key: str
     exa_api_key: str
-    model: str = "sarashina3-mini"
-    models: tuple[str, ...] = ("sarashina3-mini",)
+    model: str = "sarashina3.2-mini-thinking"
+    models: tuple[str, ...] = ("sarashina3.2-mini-thinking",)
     allowed_user_ids: frozenset[int] = frozenset()
     sandbox_url: str = "http://sandbox:8080"
     max_tool_rounds: int = 2
@@ -28,7 +28,7 @@ class Config:
     def from_env(cls) -> "Config":
         log_level = os.getenv("LOG_LEVEL", "INFO")
         logging.basicConfig(level=log_level.upper())
-        model = os.getenv("SARASHINA_MODEL", "sarashina3-mini")
+        model = os.getenv("SARASHINA_MODEL", "sarashina3.2-mini-thinking")
         models = tuple(_split(os.getenv("SARASHINA_MODELS", model)))
         if model not in models:
             raise RuntimeError(f"SARASHINA_MODEL {model} is not in SARASHINA_MODELS")
