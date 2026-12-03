@@ -11,7 +11,7 @@
 
 | 項目 | 決定 |
 | --- | --- |
-| LLM モデル | sarashina3-mini（既定）・sarashina3-nano・sarashina3.2-mini-thinking を `/model` で切り替え（guard は不使用） |
+| LLM モデル | sarashina3.2-mini-thinking（既定）・sarashina3-nano・sarashina3.2v-nano-thinking を `/model` で切り替え（guard は不使用） |
 | 会話履歴 | メンション時、直近 N 件のチャンネル履歴のうち、メンションした人の発言と bot のその人への返事だけをコンテキストに含める |
 | 応答方式 | 単発送信（生成完了後に 1 メッセージ送信。ストリーミング・編集なし） |
 | LLM クライアント | 自前の薄いラッパー（httpx。OpenAI SDK は使わない） |
@@ -23,18 +23,27 @@ Chat Completions は OpenAI 互換に見えるが、**ドキュメント未記�
 1 つでも送ると HTTP 400** で落ちる。クライアントは以下を守る。
 
 - リクエスト JSON はホワイトリスト方式で構築する（必要なキーだけ明示的に積む）
-- 出力上限は `max_completion_tokens`（既定・上限とも 8,000）。`max_tokens` は 400
+- 出力上限は `max_completion_tokens`。範囲は思考モデル（sarashina3.2-mini-thinking・
+  sarashina3.2v-nano-thinking）が 1〜32,768、それ以外が 1〜8,000 で、既定はどちらも上限と同じ。
+  クライアントは送らないので既定のまま。`max_tokens` は 400
 - `logprobs` / `stream_options` 等は送らない
-- `GET /v1/models` は存在しない（404）→ モデル ID は設定値（ConfigMap）
+- `GET /v1/models` は返るようになったが、モデル ID は今までどおり設定値（ConfigMap）から取る
+  （`/model` の選択肢を API の一覧に合わせて自動で変えることはしない）
 - `tool_choice` を `tools` と併用する場合、自律判断させたいなら `"auto"` を明示指定
   （省略時は `required` 扱い）
 - ストリーミング不使用のため `stream` は常に送らない
-- `reasoning_effort`（`low` / `medium` / `high`）を受け付けるのは sarashina3.2-mini-thinking だけで、
-  ほかのモデルに送ると 400（`reasoning_effort is not supported for model ...`）。
-  そのため送るのはリクエスト時のモデル名がちょうど `sarashina3.2-mini-thinking` のときだけにする
+- `reasoning_effort`（`low` / `medium` / `high`）を受け付けるのは sarashina3.2-mini-thinking と
+  sarashina3.2v-nano-thinking の 2 つだけで、ほかのモデルに送ると 400
+  （`reasoning_effort is not supported for model ...`）。
+  そのため送るのはリクエスト時のモデル名がこの 2 つのどちらかのときだけにする
   （`-thinking` で終わるかでは判定しない。対応が分からないモデルで 400 を招くため）
+- 画像入力を受け付けるのは sarashina3.2v-nano-thinking だけ（制約は「画像入力」に記載。
+  リクエスト本文は画像込みで約 8 MiB まで）
 - エラー本文は `{"message": "..."}` のみ。400 の原因は body から分からないので、
-  クライアントは送出リクエスト JSON 全体を debug ログに出す
+  クライアントは送出リクエスト JSON 全体を debug ログに出す。画像の base64 だけは
+  サイズに置き換えて出す
+- sarashina3-mini は 2026-11-27 に提供を終了した。呼ぶと 400
+  （`sarashina3-mini is not allowed for model`）になる
 
 ### レート制限対応
 
@@ -42,12 +51,12 @@ Chat Completions は OpenAI 互換に見えるが、**ドキュメント未記�
 
   | モデル | RPM |
   | --- | --- |
-  | sarashina3-mini | 30 |
   | sarashina3.2-mini-thinking | 30 |
+  | sarashina3.2v-nano-thinking | 30 |
   | sarashina3-nano | 60 |
   | sarashina3-guard | 6 |
   | Embeddings / Rerank | 60 |
-  | Translate | 30 |
+  | Translate（sarashina3.2-translate。`model` は無視される） | 30 |
 
 - 1 分ごとにリセットされる固定ウィンドウで、バーストの持ち越しは無い
 - 超えると 429 が返り、`Retry-After` ヘッダーに次のウィンドウまでの秒数（整数、切り上げ）が付く。
@@ -55,7 +64,7 @@ Chat Completions は OpenAI 互換に見えるが、**ドキュメント未記�
 - クライアント側にスライディングウィンドウ（直近 60 秒）のリミッタを置く（`RATE_LIMIT_RPM`、既定 30）。
   スライディングウィンドウは同じ上限の固定ウィンドウより厳しいので、リミッタを通る限りどの 1 分間でも上限を超えない
 - リミッタはプロセス内のみでよい（単一レプリカ構成のため）
-- 翻訳（sarashina3-translate）はチャットのモデルとは別枠の 30 RPM なので、クライアント側にも翻訳専用のリミッタを
+- 翻訳（sarashina3.2-translate）はチャットのモデルとは別枠の 30 RPM なので、クライアント側にも翻訳専用のリミッタを
   別に置く（上限は同じ `RATE_LIMIT_RPM`）。翻訳がチャットの枠を食わず、チャットも翻訳の枠を食わない
 - Embeddings には待機型の専用リミッタを置く（既定 55 RPM。公式上限 60 RPM に余裕を持たせる）。
   索引構築と質問の埋め込みで共有し、チャットや翻訳の枠は使わない。
@@ -91,6 +100,42 @@ Chat Completions は OpenAI 互換に見えるが、**ドキュメント未記�
 - エラー時: レート制限超過は「{x}秒後にもう一度送信してください。」、
   それ以外の API 失敗などは「返信に失敗した」旨の短文を返す
   （スタックトレース等を Discord に出さない）
+
+## 画像入力
+
+画像を読めるのは sarashina3.2v-nano-thinking だけなので、読むかどうかはリクエスト時の
+`/model` で決める。メンション以外（論文スレッドなど）では画像を扱わない。
+
+- メンションに画像が付いていて、今のモデルが sarashina3.2v-nano-thinking でないときは
+  モデルを呼ばずに
+  「今のモデル（{model}）では画像を読めません。画像を読むには /model で sarashina3.2v-nano-thinking に切り替えてください。」
+  と返す
+- 送る画像は 1 枚だけ。メンション自身の最初の画像添付を使い、無ければ返信先の最初の画像添付を使う。
+  返信先は `message.reference.resolved` が `discord.Message` のときだけで（ほかの人のメッセージでもよい）、
+  解決していない返信先は取りに行かない
+- 画像添付は `attachment.content_type` が `image/` で始まるものとする
+- 画像は base64 の data URL（`data:image/png;base64,...` / `data:image/jpeg;base64,...`）で送る。
+  https の URL は受け付けない
+- リクエスト本文は全体で約 8 MiB まで。base64 の画像が 6.6 MB なら通り、9.2 MB にすると
+  413（`Request Entity Too Large`）になる。そのため送る画像は 4 MiB 以下に抑える
+- 20 MiB を超える添付はダウンロードする前に断り、「画像が大きすぎて読めません（20 MiB まで）。」と返す
+- ダウンロードした画像はイベントループの外（`asyncio.to_thread`）で 1 枚分の data URL に整える
+- 会話履歴は今までどおりテキストだけを入れ、画像はメンションの最後の user 発言にだけ付ける。
+  本文が空のメンションでも、画像だけの user 発言として送る
+- 画像の整形:
+  - PNG / JPEG で、拡大・縮小も回転も要らず 4 MiB 以下のときは元のバイト列をそのまま使う
+  - それ以外は作り直す。JPEG 由来は JPEG（品質 90）、それ以外は PNG（PNG で保存できない
+    モードは変換する）。4 MiB を超えたら JPEG（品質 85。透過は白に合成する）に落とし、
+    それでも超えたら「この画像は読めませんでした。」と返す
+  - 読めない画像は「この画像は読めませんでした。」
+  - 元画像（ヘッダ）の画素数が 2,500 万画素を超える画像は、デコードする前に
+    「画像の画素数が多すぎて読めません（2,500 万画素まで）。」と返す
+  - アニメーション画像は 1 コマ目だけを使い、EXIF の向きを反映する
+  - 縦横比が 200:1 を超える画像は「縦横比が 200:1 を超える画像は読めません。」
+  - 画素数が 50,176〜2,304,000 に入り、整数に丸めたあとも縦横比が 200:1 以下になるよう、
+    縦横比を保って拡大・縮小する
+- 画像 1 枚につき 1 行、元のサイズ・送る data URL のサイズ・形式を INFO ログに残す。
+  画像のバイト列とユーザーの本文はログに出さない
 
 ## arXiv 論文のスレッドと RAG
 
@@ -154,9 +199,10 @@ Chat Completions は OpenAI 互換に見えるが、**ドキュメント未記�
 - `/model [name]`: `SARASHINA_MODELS` から選んで切り替える。省略すると今のモデルを表示する。
   `DISCORD_ALLOWED_USERS` の人だけ使え、応答は本人にだけ見える（ephemeral）
 - `/effort level`: `low` / `medium` / `high` から選んで `reasoning_effort` を指定する。
-  今のモデルが sarashina3.2-mini-thinking でなければ「{model} では effort を指定できません。」と返して何も変えない。
+  今のモデルが sarashina3.2-mini-thinking か sarashina3.2v-nano-thinking でなければ
+  「{model} では effort を指定できません。」と返して何も変えない。
   使える人と ephemeral は `/model` と同じ。起動直後は未指定で、そのあいだは `reasoning_effort` を送らない
-- 指定した effort は `/model` で切り替えても残り、sarashina3.2-mini-thinking に戻すとまた効く
+- 指定した effort は `/model` で切り替えても残り、思考モデルに戻すとまた効く
 - 切り替えはプロセス内だけで、Pod が作り直されると `SARASHINA_MODEL` と effort 未指定に戻る
 - `/translate source text`: `source`（`ja` / `en`）の文章 `text` をもう一方の言語に翻訳する（`POST /v1/translate`）。
   `text` は 1〜5,000 文字で、超える入力は Discord 側で弾く。使える人は `/model` と同じで、
@@ -175,14 +221,14 @@ Chat Completions は OpenAI 互換に見えるが、**ドキュメント未記�
 | --- | --- |
 | `DISCORD_TOKEN` | k3s Secret |
 | `SARASHINA_API_KEY` | k3s Secret |
-| `SARASHINA_MODEL`（既定 sarashina3-mini） | ConfigMap |
+| `SARASHINA_MODEL`（既定 sarashina3.2-mini-thinking） | ConfigMap |
 | `SARASHINA_MODELS`（`/model` の選択肢、カンマ区切り。`SARASHINA_MODEL` を含める） | ConfigMap |
 | `DISCORD_ALLOWED_USERS`（ターミナルと `/model`・`/effort`・`/translate`・「日本語に翻訳」を使える Discord ユーザー ID、カンマ区切り） | k3s Secret |
 | `SANDBOX_URL`（既定 `http://sandbox:8080`） | ConfigMap |
 | `MAX_TOOL_ROUNDS`（既定 2。`+ 1` が `RATE_LIMIT_RPM` 以下） | ConfigMap |
 | `CONTEXT_MESSAGE_COUNT`（既定 10） | ConfigMap |
 | `SYSTEM_PROMPT` | ConfigMap |
-| `RATE_LIMIT_RPM`（既定 30。sarashina3-mini・sarashina3.2-mini-thinking の上限。翻訳のリミッタにも別枠で同じ値を使う） | ConfigMap |
+| `RATE_LIMIT_RPM`（既定 30。sarashina3.2-mini-thinking・sarashina3.2v-nano-thinking の上限。翻訳のリミッタにも別枠で同じ値を使う） | ConfigMap |
 
 ## k3s デプロイ仕様
 
@@ -201,6 +247,8 @@ Chat Completions は OpenAI 互換に見えるが、**ドキュメント未記�
 - 論文索引の永続化と再起動後の自動復元
 - 会話履歴のデータベース保存
 - モデレーション（sarashina3-guard）
+- メンションとその返信先以外（会話履歴）の画像、論文スレッドでの画像入力
+- 本文や埋め込みにある画像 URL の取得、1 回のリクエストで 2 枚以上の画像
 
 ## 今後の検証事項（実装前に確認）
 

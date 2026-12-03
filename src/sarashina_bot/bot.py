@@ -10,6 +10,7 @@ from discord import app_commands
 
 from .config import Config
 from .exa import ExaClient, ExaError
+from .image import ImageError, prepare_image
 from .paper import (
     PaperError,
     PaperIndex,
@@ -22,13 +23,25 @@ from .paper import (
     parse_paragraph,
 )
 from .responses import answer_text as _answer
-from .sarashina import REASONING_EFFORT_MODEL, RateLimitExceeded, SarashinaClient
+from .sarashina import (
+    REASONING_EFFORT_MODELS,
+    VISION_MODELS,
+    RateLimitExceeded,
+    SarashinaClient,
+)
 from .terminal import TerminalClient, TerminalError
 
 log = logging.getLogger(__name__)
 
 MAX_MESSAGE_LENGTH = 2000
 REPLY_FAILED = "ごめんなさい、返信に失敗しました。"
+# The API caps the whole request body at ~8 MiB; this only limits what we download.
+MAX_IMAGE_ATTACHMENT_BYTES = 20 * 1024 * 1024
+IMAGE_MODEL_GUIDANCE = (
+    "今のモデル（{model}）では画像を読めません。"
+    "画像を読むには /model で sarashina3.2v-nano-thinking に切り替えてください。"
+)
+IMAGE_TOO_LARGE = "画像が大きすぎて読めません（20 MiB まで）。"
 
 WEB_SEARCH_TOOL = {
     "type": "function",
@@ -92,12 +105,13 @@ def build_messages(
     history: list[HistoryMessage],
     trigger: HistoryMessage,
     system_prompt: str,
-) -> list[dict[str, str]]:
+    image_url: str | None = None,
+) -> list[dict]:
     """Build the chat payload from oldest-first history plus the trigger message.
 
     Only the trigger author's messages and this bot's replies to them are kept.
     """
-    messages: list[dict[str, str]] = [
+    messages: list[dict] = [
         {
             "role": "system",
             "content": f"{system_prompt}\n\n話しかけているのは{trigger.name}さんです。",
@@ -127,8 +141,16 @@ def build_messages(
         if role == "assistant" and len(messages) == 1:
             continue
         messages.append({"role": role, "content": message.content})
+    if image_url is None:
+        if trigger.content:
+            messages.append({"role": "user", "content": trigger.content})
+        return messages
+    # Only the trigger may carry the image; the history stays text-only.
+    parts: list[dict] = []
     if trigger.content:
-        messages.append({"role": "user", "content": trigger.content})
+        parts.append({"type": "text", "text": trigger.content})
+    parts.append({"type": "image_url", "image_url": {"url": image_url}})
+    messages.append({"role": "user", "content": parts})
     return messages
 
 
@@ -144,6 +166,46 @@ def _reply_to_author_id(message: discord.Message, authors: dict[int, int]) -> in
     if isinstance(reference.resolved, discord.Message):
         return reference.resolved.author.id
     return authors.get(reference.message_id, _UNKNOWN_AUTHOR_ID)
+
+
+def _first_image(attachments) -> discord.Attachment | None:
+    for attachment in attachments:
+        if (attachment.content_type or "").startswith("image/"):
+            return attachment
+    return None
+
+
+def image_attachment(message: discord.Message) -> discord.Attachment | None:
+    """Pick the one image the API accepts for this mention.
+
+    The mention's own attachment wins; otherwise the message it replies to may carry one.
+    """
+    attachment = _first_image(message.attachments)
+    if attachment is not None:
+        return attachment
+    reference = message.reference
+    if reference is None:
+        # Fetching an unresolved reference would mean another API call for every mention.
+        return None
+    if not isinstance(reference.resolved, discord.Message):
+        return None
+    return _first_image(reference.resolved.attachments)
+
+
+async def _read_image(attachment: discord.Attachment) -> str:
+    # The API caps the whole request body at ~8 MiB, so refuse huge files before downloading.
+    if attachment.size > MAX_IMAGE_ATTACHMENT_BYTES:
+        raise ImageError(IMAGE_TOO_LARGE)
+    data = await attachment.read()
+    # Decoding and resizing is CPU work and would otherwise hold up the gateway heartbeat.
+    image_url = await asyncio.to_thread(prepare_image, data)
+    log.info(
+        "image: original=%d bytes sent=%d bytes format=%s",
+        len(data),
+        len(image_url),
+        "png" if image_url.startswith("data:image/png") else "jpeg",
+    )
+    return image_url
 
 
 def split_message(text: str, limit: int = MAX_MESSAGE_LENGTH) -> list[str]:
@@ -247,7 +309,7 @@ def handle_effort_command(
 ) -> str:
     if user_id not in config.allowed_user_ids:
         return "effort を指定する権限がありません。"
-    if sarashina.model != REASONING_EFFORT_MODEL:
+    if sarashina.model not in REASONING_EFFORT_MODELS:
         return f"{sarashina.model} では effort を指定できません。"
     sarashina.reasoning_effort = level
     log.info("reasoning effort set to %s by %s", level, user_id)
@@ -330,7 +392,7 @@ class SarashinaBot(discord.Client):
 
     def _effort_command(self) -> app_commands.Command:
         @app_commands.command(
-            name="effort", description="sarashina3.2-mini-thinking の推論の深さを指定します"
+            name="effort", description="思考モデルの推論の深さを指定します"
         )
         @app_commands.describe(level="推論の深さ")
         @app_commands.choices(
@@ -437,6 +499,16 @@ class SarashinaBot(discord.Client):
             return
 
         try:
+            attachment = image_attachment(message)
+            image_url = None
+            if attachment is not None:
+                if self._sarashina.model not in VISION_MODELS:
+                    await _reply(
+                        message,
+                        IMAGE_MODEL_GUIDANCE.format(model=self._sarashina.model),
+                    )
+                    return
+                image_url = await _read_image(attachment)
             history = [
                 m
                 async for m in message.channel.history(
@@ -448,7 +520,9 @@ class SarashinaBot(discord.Client):
             authors = {m.id: m.author.id for m in history}
             records = [self._history_message(m, authors) for m in history]
             trigger = self._history_message(message, authors)
-            payload = build_messages(records, trigger, self._config.system_prompt)
+            payload = build_messages(
+                records, trigger, self._config.system_prompt, image_url
+            )
 
             async with message.channel.typing():
                 reply = await generate_reply(
@@ -470,6 +544,9 @@ class SarashinaBot(discord.Client):
                 await message.channel.send(
                     chunk, allowed_mentions=allowed, suppress_embeds=True
                 )
+        except ImageError as exc:
+            log.warning("image rejected: %s", exc)
+            await _reply(message, str(exc))
         except RateLimitExceeded as exc:
             log.warning("rate limited: %s (retry_after=%s)", exc, exc.retry_after)
             await message.reply(
@@ -480,7 +557,7 @@ class SarashinaBot(discord.Client):
         except Exception:
             log.exception("failed to generate reply")
             await message.reply(
-                "ごめんなさい、返信に失敗しました。",
+                REPLY_FAILED,
                 allowed_mentions=discord.AllowedMentions.none(),
                 suppress_embeds=True,
             )

@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import io
 import json
 import logging
 import threading
@@ -7,9 +9,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from PIL import Image
 
 import sarashina_bot.bot as bot_module
 from sarashina_bot.bot import (
+    IMAGE_MODEL_GUIDANCE,
+    IMAGE_TOO_LARGE,
     RUN_COMMAND_TOOL,
     SarashinaBot,
     WEB_SEARCH_TOOL,
@@ -20,6 +25,7 @@ from sarashina_bot.bot import (
     handle_effort_command,
     handle_model_command,
     handle_translate_command,
+    image_attachment,
     rate_limited_message,
     split_message,
 )
@@ -27,7 +33,6 @@ from sarashina_bot.config import Config
 from sarashina_bot.paper import PaperError, PaperIndex, Paragraph, format_paragraph
 from sarashina_bot.exa import ExaError
 from sarashina_bot.sarashina import (
-    REASONING_EFFORT_MODEL,
     RateLimitExceeded,
     SarashinaError,
 )
@@ -104,6 +109,39 @@ def test_empty_content_is_skipped():
 def test_empty_trigger_is_not_appended():
     out = build_messages([user(1, "one")], user(2, ""), "sys")
     assert contents(out) == ["one"]
+
+
+IMAGE_URL = "data:image/png;base64,AAAA"
+
+
+def test_build_messages_attaches_the_image_to_the_trigger():
+    out = build_messages([user(1, "one")], user(2, "two"), "sys", IMAGE_URL)
+
+    assert contents(out[:-1]) == ["one"]
+    assert out[-1] == {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "two"},
+            {"type": "image_url", "image_url": {"url": IMAGE_URL}},
+        ],
+    }
+
+
+def test_build_messages_with_image_and_empty_text_keeps_the_user_turn():
+    out = build_messages([user(1, "one")], user(2, ""), "sys", IMAGE_URL)
+
+    assert out[-1] == {
+        "role": "user",
+        "content": [{"type": "image_url", "image_url": {"url": IMAGE_URL}}],
+    }
+
+
+def test_build_messages_without_image_is_unchanged():
+    assert build_messages([user(1, "one")], user(2, "two"), "sys") == [
+        {"role": "system", "content": "sys\n\n話しかけているのはuさんです。"},
+        {"role": "user", "content": "one"},
+        {"role": "user", "content": "two"},
+    ]
 
 
 def test_other_humans_are_excluded():
@@ -184,6 +222,74 @@ def test_reply_to_author_id():
     unknown = _reply_to_author_id(reply_to_missing(), authors)
     assert unknown is not None
     assert unknown not in (USER_ID, OTHER_ID, BOT_ID)
+
+
+class RepliedMessage(discord.Message):
+    """Just enough of a Message for isinstance(reference.resolved, discord.Message)."""
+
+    def __init__(self, attachments):
+        self._attachments = attachments
+        self.author = SimpleNamespace(id=USER_ID, display_name="replier")
+
+    @property
+    def attachments(self):
+        return self._attachments
+
+
+def attachment(content_type="image/png"):
+    return SimpleNamespace(content_type=content_type)
+
+
+def replied_with(attachments):
+    return SimpleNamespace(
+        attachments=[], reference=SimpleNamespace(resolved=RepliedMessage(attachments))
+    )
+
+
+def test_image_attachment_prefers_the_mention_own_image():
+    own = attachment("image/png")
+    message = replied_with([attachment("image/jpeg")])
+    message.attachments = [own]
+
+    assert image_attachment(message) is own
+
+
+def test_image_attachment_falls_back_to_the_replied_message():
+    image = attachment("image/webp")
+    message = replied_with([attachment("application/pdf"), image])
+
+    assert image_attachment(message) is image
+
+
+def test_image_attachment_ignores_non_image_attachments():
+    image = attachment("image/gif")
+    message = SimpleNamespace(
+        attachments=[
+            attachment("application/pdf"),
+            attachment(None),
+            image,
+        ],
+        reference=None,
+    )
+
+    assert image_attachment(message) is image
+
+
+def test_image_attachment_ignores_an_unresolved_reference():
+    assert image_attachment(SimpleNamespace(attachments=[], reference=None)) is None
+    unresolved = SimpleNamespace(attachments=[], reference=None)
+    unresolved.reference = SimpleNamespace(
+        resolved=None, message_id=999
+    )
+    assert image_attachment(unresolved) is None
+    # resolved may also be an Interaction or another object; only a Message carries attachments.
+    assert image_attachment(replied_with([attachment()])) is not None
+    assert image_attachment(
+        SimpleNamespace(
+            attachments=[],
+            reference=SimpleNamespace(resolved=object(), message_id=999),
+        )
+    ) is None
 
 
 def test_continuation_at_window_start_is_dropped():
@@ -598,7 +704,7 @@ def test_model_command_refuses_others():
 
 
 def test_effort_command_sets_effort_on_thinking_model():
-    sarashina = FakeModelHolder(REASONING_EFFORT_MODEL)
+    sarashina = FakeModelHolder("sarashina3.2-mini-thinking")
 
     text = handle_effort_command(sarashina, CONFIG, 42, "high")
 
@@ -606,18 +712,27 @@ def test_effort_command_sets_effort_on_thinking_model():
     assert text == "effort を high にしました。"
 
 
+def test_effort_command_accepts_the_vision_thinking_model():
+    sarashina = FakeModelHolder("sarashina3.2v-nano-thinking")
+
+    text = handle_effort_command(sarashina, CONFIG, 42, "medium")
+
+    assert sarashina.reasoning_effort == "medium"
+    assert text == "effort を medium にしました。"
+
+
 def test_effort_command_refuses_other_models():
-    sarashina = FakeModelHolder("sarashina3-mini")
+    sarashina = FakeModelHolder("sarashina3-nano")
     sarashina.reasoning_effort = "low"
 
     text = handle_effort_command(sarashina, CONFIG, 42, "high")
 
     assert sarashina.reasoning_effort == "low"
-    assert text == "sarashina3-mini では effort を指定できません。"
+    assert text == "sarashina3-nano では effort を指定できません。"
 
 
 def test_effort_command_refuses_others():
-    sarashina = FakeModelHolder(REASONING_EFFORT_MODEL)
+    sarashina = FakeModelHolder("sarashina3.2-mini-thinking")
 
     handle_effort_command(sarashina, CONFIG, 7, "high")
 
@@ -754,6 +869,7 @@ class Message:
         self.author = SimpleNamespace(id=author_id, bot=author_bot, display_name="reader")
         self.mentioned = mentioned
         self.reference = None
+        self.attachments = []
         self.replies = []
         self.thread_names = []
 
@@ -763,6 +879,43 @@ class Message:
     async def create_thread(self, *, name):
         self.thread_names.append(name)
         return self.created_thread
+
+
+class ImageAttachment:
+    def __init__(self, data=b"", content_type="image/png", size=None, error=None):
+        self.data = data
+        self.content_type = content_type
+        self.size = len(data) if size is None else size
+        self.error = error
+        self.reads = 0
+
+    async def read(self):
+        self.reads += 1
+        if self.error:
+            raise self.error
+        return self.data
+
+
+def png_bytes(width=300, height=300, color=(255, 0, 0)):
+    buffer = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+VISION_MODEL = "sarashina3.2v-nano-thinking"
+
+
+def vision_bot(*responses):
+    sarashina = FakeSarashina(*responses)
+    sarashina.model = VISION_MODEL
+    return sarashina, bot_fake(sarashina)
+
+
+def mention_history(message):
+    async def history(*, limit):
+        yield message
+
+    return history
 
 
 def bot_fake(sarashina=None, *, allowed_user_ids=frozenset({1})):
@@ -985,6 +1138,128 @@ async def test_existing_mention_path_in_other_channels_and_threads(kind):
     assert message.replies[0][0] == "hello"
     assert_safe_send(message.replies[0][1])
     assert not bot._papers
+
+
+@pytest.mark.parametrize(
+    "model", ["sarashina3.2-mini-thinking", "sarashina3-nano"]
+)
+async def test_image_with_non_vision_model_gets_guidance_without_calling_chat(model):
+    sarashina = FakeSarashina(text("hello"))
+    sarashina.model = model
+    bot = bot_fake(sarashina)
+    message = Message(channel_fake(discord.TextChannel), "<@100> これ見て", mentioned=True)
+    message.attachments = [ImageAttachment(png_bytes())]
+
+    await bot.on_message(message)
+
+    assert message.replies[0][0] == IMAGE_MODEL_GUIDANCE.format(model=model)
+    assert_safe_send(message.replies[0][1])
+    assert sarashina.calls == []
+
+
+async def test_image_with_vision_model_sends_exactly_one_image_part(caplog):
+    sarashina, bot = vision_bot(text("hello"))
+    channel = channel_fake(discord.TextChannel)
+    message = Message(channel, "<@100> これ見て", mentioned=True)
+    channel.history = mention_history(message)
+    data = png_bytes()
+    message.attachments = [ImageAttachment(data)]
+
+    with caplog.at_level(logging.INFO, logger="sarashina_bot.bot"):
+        await bot.on_message(message)
+
+    assert message.replies[0][0] == "hello"
+    payload = sarashina.calls[0]["messages"]
+    assert [p["type"] for p in payload[-1]["content"]] == ["text", "image_url"]
+    assert payload[-1]["content"][0]["text"] == message.clean_content
+    assert payload[-1]["content"][1]["image_url"]["url"].startswith(
+        "data:image/png;base64,"
+    )
+    image_parts = [
+        part
+        for sent in payload
+        if isinstance(sent["content"], list)
+        for part in sent["content"]
+        if part["type"] == "image_url"
+    ]
+    assert len(image_parts) == 1
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "image: original=" in logged and "format=png" in logged
+    assert base64.b64encode(data).decode("ascii") not in logged
+    assert message.clean_content not in logged
+
+
+async def test_image_from_the_replied_message_is_sent():
+    sarashina, bot = vision_bot(text("hello"))
+    channel = channel_fake(discord.TextChannel)
+    message = Message(channel, "<@100> これどう？", mentioned=True)
+    channel.history = mention_history(message)
+    message.reference = SimpleNamespace(
+        resolved=RepliedMessage([ImageAttachment(png_bytes(320, 320))])
+    )
+
+    await bot.on_message(message)
+
+    payload = sarashina.calls[0]["messages"]
+    assert payload[-1]["content"][-1]["type"] == "image_url"
+
+
+async def test_oversized_image_is_refused_before_download():
+    sarashina, bot = vision_bot(text("hello"))
+    message = Message(channel_fake(discord.TextChannel), "<@100> これ見て", mentioned=True)
+    oversized = ImageAttachment(png_bytes(), size=20 * 1024 * 1024 + 1)
+    message.attachments = [oversized]
+
+    await bot.on_message(message)
+
+    assert oversized.reads == 0
+    assert message.replies[0][0] == IMAGE_TOO_LARGE
+    assert sarashina.calls == []
+
+
+async def test_unreadable_image_replies_its_own_message():
+    sarashina, bot = vision_bot(text("hello"))
+    message = Message(channel_fake(discord.TextChannel), "<@100> これ見て", mentioned=True)
+    message.attachments = [ImageAttachment(b"not an image")]
+
+    await bot.on_message(message)
+
+    assert message.replies[0][0] == "この画像は読めませんでした。"
+    assert_safe_send(message.replies[0][1])
+    assert sarashina.calls == []
+
+
+async def test_image_download_failure_replies_the_failure_message():
+    sarashina, bot = vision_bot(text("hello"))
+    message = Message(channel_fake(discord.TextChannel), "<@100> これ見て", mentioned=True)
+    message.attachments = [ImageAttachment(error=RuntimeError("download failed"))]
+
+    await bot.on_message(message)
+
+    assert message.replies[0][0] == "ごめんなさい、返信に失敗しました。"
+    assert sarashina.calls == []
+
+
+async def test_image_preparation_runs_off_the_event_loop(monkeypatch):
+    sarashina, bot = vision_bot(text("hello"))
+    channel = channel_fake(discord.TextChannel)
+    message = Message(channel, "<@100> これ見て", mentioned=True)
+    channel.history = mention_history(message)
+    message.attachments = [ImageAttachment(png_bytes())]
+    loop_thread = threading.get_ident()
+    threads = []
+
+    def prepare(data):
+        threads.append(threading.get_ident())
+        return IMAGE_URL
+
+    monkeypatch.setattr(bot_module, "prepare_image", prepare)
+    await bot.on_message(message)
+
+    assert threads and threads[0] != loop_thread
+    assert sarashina.calls[0]["messages"][-1]["content"][-1]["image_url"] == {
+        "url": IMAGE_URL
+    }
 
 
 async def test_paper_ingestion_failure_is_logged_and_returns_short_apology(monkeypatch, caplog):

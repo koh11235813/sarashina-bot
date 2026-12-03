@@ -15,8 +15,13 @@ log = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "https://api.sarashina.ai/v1"
 # httpx's default 5s timeout is shorter than a typical non-streaming generation.
 DEFAULT_TIMEOUT = 120.0
-# The only model that accepts reasoning_effort; any other model answers it with 400.
-REASONING_EFFORT_MODEL = "sarashina3.2-mini-thinking"
+# Only these models accept reasoning_effort; any other model answers it with 400.
+# An explicit list, not a "-thinking" suffix test: an unknown model must not draw a 400.
+REASONING_EFFORT_MODELS = frozenset(
+    {"sarashina3.2-mini-thinking", "sarashina3.2v-nano-thinking"}
+)
+# The only models that accept image input in a user message.
+VISION_MODELS = frozenset({"sarashina3.2v-nano-thinking"})
 
 
 class SarashinaError(Exception):
@@ -74,7 +79,7 @@ class SarashinaClient:
     ) -> None:
         # Public so /model can switch it at runtime; every later request uses the new value.
         self.model = model
-        # Set by /effort; kept across /model switches but sent only to REASONING_EFFORT_MODEL.
+        # Set by /effort; kept across /model switches but sent only to REASONING_EFFORT_MODELS.
         self.reasoning_effort: str | None = None
         self._limiter = _RateLimiter(rpm, clock=clock)
         # The API limit is per model, so translation must not use up the chat model's slots.
@@ -101,13 +106,14 @@ class SarashinaClient:
         return await self._request(messages, tools)
 
     async def _request(self, messages: list[dict], tools: list[dict] | None) -> dict:
+        # content may be a parts list (text + image_url); send the messages verbatim.
         body = {"model": self.model, "messages": messages}
-        if self.reasoning_effort is not None and self.model == REASONING_EFFORT_MODEL:
+        if self.reasoning_effort is not None and self.model in REASONING_EFFORT_MODELS:
             body["reasoning_effort"] = self.reasoning_effort
         if tools is not None:
             body["tools"] = tools
             body["tool_choice"] = "auto"
-        log.debug("sarashina request: %s", json.dumps(body, ensure_ascii=False))
+        log.debug("sarashina request: %s", json.dumps(_loggable(body), ensure_ascii=False))
         response = await self._post("/chat/completions", body)
         _raise_for_status(response)
         data = response.json()
@@ -190,6 +196,42 @@ class SarashinaClient:
             return await self._client.post(path, json=body)
         except httpx.HTTPError as exc:
             raise SarashinaError(str(exc)) from exc
+
+
+def _loggable(body: dict) -> dict:
+    """Copy the body with base64 image data replaced by its size.
+
+    The debug dump exists to explain 400s; dumping an image would only flood the pod log
+    with the user's data.
+    """
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return body
+    return {**body, "messages": [_loggable_message(message) for message in messages]}
+
+
+def _loggable_message(message: dict) -> dict:
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return message
+    return {**message, "content": [_loggable_part(part) for part in content]}
+
+
+def _loggable_part(part: dict) -> dict:
+    image = part.get("image_url") if isinstance(part, dict) else None
+    url = image.get("url") if isinstance(image, dict) else None
+    if not isinstance(url, str):
+        return part
+    payload = url.partition(",")[2]
+    return {
+        **part,
+        "image_url": {**image, "url": f"<image: {_base64_size(payload)} bytes base64>"},
+    }
+
+
+def _base64_size(payload: str) -> int:
+    # Cheap and exception-free: padding characters never count toward decoded bytes.
+    return max(0, len(payload) * 3 // 4 - payload.count("="))
 
 
 def _raise_for_status(response: httpx.Response) -> None:

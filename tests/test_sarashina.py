@@ -1,3 +1,4 @@
+import base64
 import json
 import logging
 
@@ -5,7 +6,8 @@ import httpx
 import pytest
 
 from sarashina_bot.sarashina import (
-    REASONING_EFFORT_MODEL,
+    REASONING_EFFORT_MODELS,
+    VISION_MODELS,
     RateLimitExceeded,
     SarashinaClient,
     SarashinaError,
@@ -306,24 +308,77 @@ async def sent_body(model, reasoning_effort):
     return captured["body"]
 
 
-async def test_reasoning_effort_is_sent_to_thinking_model():
-    body = await sent_body(REASONING_EFFORT_MODEL, "high")
-    assert body["reasoning_effort"] == "high"
+async def test_reasoning_effort_is_sent_to_thinking_models():
+    for model in sorted(REASONING_EFFORT_MODELS):
+        body = await sent_body(model, "high")
+        assert body["reasoning_effort"] == "high"
 
 
 async def test_reasoning_effort_is_not_sent_to_other_models():
-    body = await sent_body("sarashina3-mini", "high")
+    body = await sent_body("sarashina3-nano", "high")
     assert "reasoning_effort" not in body
 
 
 async def test_reasoning_effort_is_not_sent_when_unset():
-    body = await sent_body(REASONING_EFFORT_MODEL, None)
+    body = await sent_body("sarashina3.2-mini-thinking", None)
     assert "reasoning_effort" not in body
 
 
 async def test_reasoning_effort_needs_exact_model_name():
     body = await sent_body("foo-thinking", "high")
     assert "reasoning_effort" not in body
+
+
+def test_reasoning_effort_models_are_an_explicit_list():
+    assert REASONING_EFFORT_MODELS == {
+        "sarashina3.2-mini-thinking",
+        "sarashina3.2v-nano-thinking",
+    }
+    assert VISION_MODELS == {"sarashina3.2v-nano-thinking"}
+
+
+async def test_list_content_is_passed_through_unchanged():
+    captured = {}
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "見て"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ],
+        }
+    ]
+
+    async def handler(request):
+        captured["body"] = json.loads(request.content)
+        return ok("hi")
+
+    client = make_client(handler)
+    await client.chat(messages)
+
+    assert captured["body"]["messages"] == messages
+
+
+async def test_debug_log_hides_base64_image_data(caplog):
+    payload = base64.b64encode(b"secret-image-bytes").decode("ascii")
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "見て"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{payload}"}},
+            ],
+        }
+    ]
+    client = make_client(lambda request: ok("hi"))
+    with caplog.at_level(logging.DEBUG, logger="sarashina_bot.sarashina"):
+        await client.chat(messages)
+
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert payload not in logged
+    assert "secret-image-bytes" not in logged
+    assert f"<image: {len(b'secret-image-bytes')} bytes base64>" in logged
+    assert "見て" in logged
 
 
 async def test_reasoning_effort_is_unset_at_start():
