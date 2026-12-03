@@ -7,7 +7,8 @@
 - モデルは [Exa](https://exa.ai) で web を検索できます（`web_search` ツール。全員に見せる）。
 - `DISCORD_ALLOWED_USERS` に入っている人には `run_command` ツールも見せます。別の Pod のサンドボックスに HTTP でコマンドを送り、bash で実行します。
 - 同じく `DISCORD_ALLOWED_USERS` の人は `/model [name]` で `SARASHINA_MODELS` のモデルに切り替えられます（返事は本人にだけ見え、切り替えはプロセスが再起動するまで続きます）。
-- `/effort level` では `reasoning_effort`（`low` / `medium` / `high`）を指定できます。受け付けるのは `sarashina3.2-mini-thinking` だけなので、ほかのモデルのときは断り、送るのもこのモデルを選んでいるあいだだけです。指定は `/model` で切り替えても残ります。考えているうちに出力の上限を使い切って回答が空になったときは、「回答が出せませんでした。effort を下げてください。」と返します。
+- `/effort level` では `reasoning_effort`（`low` / `medium` / `high`）を指定できます。受け付けるのは思考モデル（`sarashina3.2-mini-thinking`・`sarashina3.2v-nano-thinking`）だけなので、ほかのモデルのときは断り、送るのもこの 2 つのどちらかを選んでいるあいだだけです。指定は `/model` で切り替えても残ります。考えているうちに出力の上限を使い切って回答が空になったときは、「回答が出せませんでした。effort を下げてください。」と返します。
+- 画像を読めるのは、今のモデルが `sarashina3.2v-nano-thinking` のときだけです。画像を添付してメンションするか、画像付きのメッセージへの返信でメンションすると、その画像を質問と一緒に送ります（1 枚だけ。メンション自身の最初の画像添付を使い、無ければ返信先の最初の画像添付を使います）。PNG / JPEG のほか、Pillow が読める形式は変換して送ります。ほかのモデルのときは画像を読めない旨と `/model` での切り替えを返し、モデルは呼びません。API の上限（50,176〜2,304,000 画素、縦横比 200:1 まで、4 MiB 以下）に合わせて整え、20 MiB を超える添付はダウンロードする前に、2,500 万画素を超える画像はデコードする前に断ります。会話履歴にある画像、論文スレッドの画像、本文や埋め込みの画像 URL、2 枚以上の画像は対象外です。
 - 同じ人は `/translate source text` で、Sarashina の翻訳 API を使って日本語と英語を翻訳できます。`source` に `ja` か `en` を選ぶと、もう一方の言語に訳します。`text` は 5,000 文字までです。返事は全員に見え、中身は訳文だけです（2,000 文字を超えたら分けて送ります）。失敗したときは「翻訳に失敗しました。」と返します。翻訳は会話の文脈には入りません。
 
 - テキストチャンネルに arXiv URL を貼ると、メンションなしで `arXiv:{id}` スレッドを作ります。
@@ -40,7 +41,7 @@
 
 ### 会話の文脈
 
-メンションされると、チャンネルの直近 `CONTEXT_MESSAGE_COUNT` 件を取ってきて、メンションした人の発言（`user`）と、その人への bot の返事（長文を分けて送った続きも含む。`assistant`）だけを残し、ほかの人の発言は捨てます。先頭が `assistant` になったら、それは捨てて `user` から始めます。システムプロンプトの末尾には「話しかけているのは〇〇さんです。」を足します。履歴は保存せず、毎回 Discord から読みます。
+メンションされると、チャンネルの直近 `CONTEXT_MESSAGE_COUNT` 件を取ってきて、メンションした人の発言（`user`）と、その人への bot の返事（長文を分けて送った続きも含む。`assistant`）だけを残し、ほかの人の発言は捨てます。先頭が `assistant` になったら、それは捨てて `user` から始めます。システムプロンプトの末尾には「話しかけているのは〇〇さんです。」を足します。履歴はテキストだけで、画像を読めるモデルのときも画像はメンションの最後の発言にだけ付けます。履歴は保存せず、毎回 Discord から読みます。
 
 ## 設定
 
@@ -52,7 +53,7 @@
 | `SARASHINA_API_KEY` | ○ | | Sarashina の API キー |
 | `EXA_API_KEY` | ○ | | `web_search` に使う Exa の API キー |
 | `DISCORD_ALLOWED_USERS` | | 空 | `run_command`・`/model`・`/effort`・`/translate` とメッセージコンテキストメニュー「日本語に翻訳」を使える Discord ユーザー ID（カンマ区切り） |
-| `SARASHINA_MODEL` | | `sarashina3-mini` | 起動時のモデル。`SARASHINA_MODELS` に入っていないと起動しない |
+| `SARASHINA_MODEL` | | `sarashina3.2-mini-thinking` | 起動時のモデル。`SARASHINA_MODELS` に入っていないと起動しない |
 | `SARASHINA_MODELS` | | `SARASHINA_MODEL` の値 | `/model` の選択肢（カンマ区切り） |
 | `SANDBOX_URL` | | `http://sandbox:8080` | サンドボックスのベース URL |
 | `MAX_TOOL_ROUNDS` | | `2` | 1 回のメンションでツールを回す上限。`MAX_TOOL_ROUNDS + 1` は `RATE_LIMIT_RPM` 以下 |
